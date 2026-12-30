@@ -10460,78 +10460,65 @@ def show_fundamental_analysis_page():
 # mistaken for a coin-flip heuristic.
 # =====================================================
 
-def _class_base_rate(reference_df, direction):
-    """
-    How often this class's success condition happens *anyway*, measured over the
-    whole reference sample — NOT over the rows the model chose to label that way.
+# First prediction_date written by the v5 job. Confidence and the actionable rule
+# changed that day, so accuracy is never averaged across it.
+V5_START = '2026-12-30'
 
-    That distinction is the entire point. Scoring "of the rows I called UP, how
-    many rose?" against "of the rows I called UP, how many rose?" is a tautology
-    that yields zero lift by construction. The honest comparison is against the
-    unconditional rate across every graded prediction in the same market and
-    window: that is what a no-skill model that always guessed this class would
-    have scored.
+DAILY_BASE_RATE_SQL = """
+    SELECT market, prediction_date, MAX(median_change) AS median_change,
+           AVG(CASE WHEN actual_change_pct > 0 THEN 100.0 ELSE 0 END) AS base_up,
+           AVG(CASE WHEN actual_change_pct < 0 THEN 100.0 ELSE 0 END) AS base_down,
+           AVG(CASE WHEN ABS(actual_change_pct) < ISNULL(band, 0.015) * 100
+                    THEN 100.0 ELSE 0 END) AS base_flat
+    FROM (
+        SELECT market, prediction_date, actual_change_pct, {band} AS band,
+               PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY actual_change_pct)
+                   OVER (PARTITION BY market, prediction_date) AS median_change
+        FROM ai_prediction_history
+        WHERE actual_change_pct IS NOT NULL AND predicted_direction IS NOT NULL
+          AND prediction_date >= ?
+    ) graded
+    GROUP BY market, prediction_date
+"""
 
-      UP / DOWN : share of ALL rows that moved that way
-      FLAT      : share of ALL rows that stayed inside their own FLAT band
-                  (~37% on NASDAQ/NSE — the band is 0.5x the median absolute
-                  move, so FLAT is a minority-probability call by construction)
+
+def per_class_accuracy_table(completed_df, daily_base):
     """
-    moves = pd.to_numeric(reference_df['actual_change_pct'], errors='coerce').dropna()
-    if moves.empty:
+    Per-direction accuracy against the SAME-DAY base rate of the whole market.
+
+    daily_base comes from DAILY_BASE_RATE_SQL and covers every graded row,
+    whatever the page filters are. Computing it from the filtered rows would
+    compare the picks with themselves. Matching by day matters too: in a week
+    when 70% of stocks fell, a DOWN call is right 70% of the time with no skill.
+
+    Lift (pp) is accuracy minus that base rate: the only column that says
+    whether a call carries information.
+
+    Beat Market % is how often an UP call beat, or a DOWN call lagged, that day's
+    median stock. No skill is ~50%. It measures the rank gate directly.
+    """
+    if 'predicted_direction' not in completed_df.columns or daily_base.empty:
         return None
-    if direction == 'UP':
-        return (moves > 0).mean() * 100
-    if direction == 'DOWN':
-        return (moves < 0).mean() * 100
-    if direction == 'FLAT':
-        if 'flat_band_pct' in reference_df.columns:
-            band = (pd.to_numeric(reference_df['flat_band_pct'], errors='coerce')
-                    .reindex(moves.index) * 100).fillna(1.5)
-        else:
-            band = pd.Series(1.5, index=moves.index)
-        return (moves.abs() < band).mean() * 100
-    return None
-
-
-def per_class_accuracy_table(completed_df):
-    """
-    Per-direction accuracy alongside the unconditional base rate for that class,
-    and the lift between them. Lift is the only column that answers "is this
-    tradeable?" — accuracy alone is not comparable across classes.
-    """
-    if 'predicted_direction' not in completed_df.columns:
-        return None
-    df = completed_df[completed_df['predicted_direction'].notna()]
+    df = completed_df[completed_df['predicted_direction'].isin(['UP', 'DOWN', 'FLAT'])
+                      & completed_df['direction_correct'].notna()].copy()
     if df.empty:
         return None
-
-    rows = []
-    for market, market_df in df.groupby('market'):
-        # Reference population for base rates: every graded prediction in this
-        # market and window, whatever the model called it.
-        reference = market_df[market_df['direction_correct'].notna()]
-        if reference.empty:
-            continue
-        for direction, sub in market_df.groupby('predicted_direction'):
-            graded = sub[sub['direction_correct'].notna()]
-            if graded.empty:
-                continue
-            acc = graded['direction_correct'].mean() * 100
-            base = _class_base_rate(reference, direction)
-            rows.append({
-                'Market': market,
-                'Direction': direction,
-                'N': len(graded),
-                'Accuracy %': acc,
-                'Base Rate %': base if base is not None else float('nan'),
-                'Lift (pp)': (acc - base) if base is not None else float('nan'),
-                'Avg Confidence': graded['model_confidence'].mean(),
-            })
-
-    if not rows:
-        return None
-    return pd.DataFrame(rows).sort_values(['Market', 'Direction']).reset_index(drop=True)
+    df = df.merge(daily_base, on=['market', 'prediction_date'], how='left')
+    df['base'] = np.select([df['predicted_direction'] == 'UP', df['predicted_direction'] == 'DOWN'],
+                           [df['base_up'], df['base_down']], default=df['base_flat'])
+    df['ok'] = df['direction_correct'].astype(float) * 100
+    df['Model'] = np.where(df['prediction_date'] >= pd.Timestamp(V5_START), 'v5', 'before v5')
+    excess = df['actual_change_pct'] - df['median_change']
+    df['beat'] = np.select([df['predicted_direction'] == 'UP', df['predicted_direction'] == 'DOWN'],
+                           [(excess > 0) * 100.0, (excess < 0) * 100.0], default=np.nan)
+    out = (df.groupby(['market', 'Model', 'predicted_direction'])
+             .agg(N=('ok', 'size'), Days=('prediction_date', 'nunique'), acc=('ok', 'mean'),
+                  base=('base', 'mean'), beat=('beat', 'mean'),
+                  conf=('model_confidence', 'mean')).reset_index())
+    out['Lift (pp)'] = out['acc'] - out['base']
+    return out.rename(columns={'market': 'Market', 'predicted_direction': 'Direction', 'acc': 'Accuracy %',
+                               'base': 'Base Rate %', 'beat': 'Beat Market %', 'conf': 'Avg Confidence'})[
+        ['Market', 'Model', 'Direction', 'N', 'Days', 'Accuracy %', 'Base Rate %', 'Lift (pp)', 'Beat Market %', 'Avg Confidence']]
 
 
 def directional_accuracy(completed_df):
@@ -10634,7 +10621,7 @@ def show_backtesting_analytics_dashboard():
 
         # flat_band_pct arrives with sql/2026-09-03_add_flat_band.sql. Select it
         # only if present so the page still renders before that migration runs;
-        # _class_base_rate() falls back to a 1.5% band when the column is absent.
+        # DAILY_BASE_RATE_SQL falls back to a 1.5% band when the column is absent.
         has_flat_band = pd.read_sql("""
             SELECT COUNT(*) AS n FROM INFORMATION_SCHEMA.COLUMNS
             WHERE TABLE_NAME = 'ai_prediction_history' AND COLUMN_NAME = 'flat_band_pct'
@@ -10666,8 +10653,9 @@ def show_backtesting_analytics_dashboard():
         with scope_col3:
             actionable_only = st.checkbox(
                 "Actionable only", value=True,
-                help=("Excludes rows the job flagged is_actionable=0 (FLAT calls "
-                      "and predictions below the calibrated-confidence bar). "
+                help=("Excludes rows the job flagged is_actionable=0 (FLAT calls, "
+                      "stale or corrupt prices, and rows outside the rank or "
+                      "confidence gate). "
                       "These are stored for analysis, not as signals.")
             )
 
@@ -10893,22 +10881,27 @@ def show_backtesting_analytics_dashboard():
         # PER-CLASS ACCURACY vs BASE RATE
         # =====================
         if len(completed_df) > 0 and 'predicted_direction' in completed_df.columns:
-            per_class = per_class_accuracy_table(completed_df)
+            daily_base = pd.read_sql(
+                DAILY_BASE_RATE_SQL.format(band='flat_band_pct' if has_flat_band else 'NULL'),
+                conn, params=[str(completed_df['prediction_date'].min().date())])
+            daily_base['prediction_date'] = pd.to_datetime(daily_base['prediction_date'])
+            per_class = per_class_accuracy_table(completed_df, daily_base)
             if per_class is not None and not per_class.empty:
                 st.markdown("### 🎯 Accuracy by Predicted Direction")
                 st.caption(
                     "A single blended accuracy number is not interpretable here: each class is "
                     "graded against a different base rate. **Base Rate** is how often that "
-                    "class's success condition happens across *all* predictions in this market "
+                    "class's success condition happened across the *whole market on the same days* "
                     "— what a no-skill model that always guessed this class would score. "
                     "**Lift** is accuracy minus that, and is the only column that answers "
-                    "whether a call carries information."
+                    "whether a call carries information. **Beat Market** is how often an UP call "
+                    "beat, or a DOWN call lagged, that day's median stock; 50% means no skill."
                 )
                 st.dataframe(
                     per_class.style.format({
                         'Accuracy %': '{:.1f}', 'Base Rate %': '{:.1f}',
-                        'Lift (pp)': '{:+.1f}', 'Avg Confidence': '{:.1f}'
-                    }).background_gradient(subset=['Lift (pp)'], cmap='RdYlGn', vmin=-8, vmax=8),
+                        'Lift (pp)': '{:+.1f}', 'Beat Market %': '{:.1f}', 'Avg Confidence': '{:.1f}'
+                    }, na_rep='-').background_gradient(subset=['Lift (pp)'], cmap='RdYlGn', vmin=-8, vmax=8),
                     use_container_width=True
                 )
             st.markdown("---")
@@ -11423,11 +11416,10 @@ def show_architecture_page():
     st.markdown("---")
 
     # Strategy 2
-    st.subheader("Strategy 2 -- Unified Price Regression with Active Learning")
+    st.subheader("Strategy 2 -- Daily Direction and Rank Signals")
     st.markdown("""
-    A single project covering all three markets. Generates **price predictions** (predicted price and percentage change) 
-    for 1, 3, and 7 days ahead. Uses active learning to self-improve by tracking historical model accuracy 
-    and adjusting confidence scores based on past performance.
+    A single project covering all three markets. Each day it predicts **direction** (UP / FLAT / DOWN over the next
+    7 calendar days) and, for NSE, **ranks every stock** by how likely it is to beat its own market.
     """)
 
     st.markdown("""
@@ -11438,17 +11430,18 @@ def show_architecture_page():
     | Table | `ai_prediction_history` (`model_name = 'Ensemble'`) |
     | Models | LightGBM + Logistic Regression, blended by walk-forward accuracy share |
     | Training | Retrained from scratch every run, per sector, per market -- nothing is pickled |
-    | Prediction Type | **Direction only**: UP / FLAT / DOWN over a 7-day horizon |
+    | Direction | UP / FLAT / DOWN over 7 calendar days (trained on 5 trading bars) |
+    | Rank (NSE) | Every stock is ranked against its market each day. Not stored; it only decides `is_actionable` |
     | Magnitude | `sign(class) x std(recent returns)` -- a volatility proxy, **not** a price forecast |
-    | Confidence | Isotonic calibration of class probability into P(correct), fitted on out-of-fold walk-forward predictions |
-    | Actionable | Non-FLAT call with confidence >= `ACTIONABLE_CONFIDENCE_MIN`; filter `ISNULL(is_actionable,1)=1` |
+    | Confidence | Calibrated P(graded correct). From v5 a coin flip is ~50; earlier rows used a lower scale |
+    | Actionable | Rank gate on: top/bottom 10% **and** the direction agrees. Rank gate off: confidence >= `ACTIONABLE_CONFIDENCE_MIN`. Filter `ISNULL(is_actionable,1)=1` |
     | FLAT band | Recalibrated per market every run; stored per row in `flat_band_pct` and used by the grader |
     | Outcome Tracking | `update_actual_prices()` (Step 1 of every run, all markets) + `backfill_actual_prices.py` |
 
     **Reading accuracy from this table:** scope to `prediction_date >= '2026-05-25'`
     and `predicted_direction IS NOT NULL`. Earlier rows are retired LR/GB/RF and
-    legacy binary predictions. Report balanced accuracy and per-class lift --
-    a single blended number is dominated by FLAT's ~30% base rate.
+    legacy binary predictions. Split at 2026-12-30 (model v5), and compare each direction with
+    the share of the whole market that moved that way on the same days.
     """)
 
     st.markdown("---")

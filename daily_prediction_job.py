@@ -1,32 +1,26 @@
 """
-Daily AI Direction Prediction Job (v4 — Classification + Sector Training)
-==========================================================================
-Runs daily to:
-1. Update actual prices for past predictions (backtest)
-2. Generate new direction predictions (UP/DOWN) per sector per market
-3. Store predictions in ai_prediction_history
-4. Active learning adjusts confidence based on historical accuracy
+Daily AI Direction Prediction Job (v5)
+======================================
+Runs once per market per day:
+1. Fill in actual prices for past predictions and grade them
+2. Train on all available history, predict UP / FLAT / DOWN per ticker
+3. Rank every ticker against its market (NASDAQ and NSE)
+4. Store predictions in ai_prediction_history
 
-v4 Accuracy Improvements (42-46% → target 52-58%):
-- FIX 1: Per-SECTOR training instead of per-market pooling (+3-5%)
-- FIX 2: LightGBM is_unbalance=True for UP/DOWN class imbalance (+2-4%)
-- FIX 3: Market regime filter — skip SIDEWAYS tickers (+2-3%)
-- FIX 4: New features: week52_position, rel_strength (+2-3%)
-- FIX 5: Walk-forward windows 2 → 5 (better calibration)
-- FIX 6: Removed correlated features, trimmed to 11 independent (+1-2%)
-- FIX 7: Confidence recalibrated to actual walk-forward accuracy
+v5 changes (2026-12-30), all measured with backtest_predictions.py:
+- Target is 5 trading bars, which is what the 7-calendar-day grader measures
+  (v4 trained on 7 bars).
+- Confidence is calibrated to the grader's own rule, so a coin flip is ~50.
+- Walk-forward folds are split and purged by date, not by row.
+- The shipped model is refitted on all labelled rows, including the newest.
+- rel_strength and index_return_20d use the market's daily median return.
+  Before v5 they read a table that does not exist and were always 0.
+- Full history since 2022; tickers with an old last bar are STALE_BAR.
+- New market-wide rank model. RANK_GATE_ENABLED decides, per market, whether
+  rank or confidence makes a row actionable. The rank itself is not stored: it
+  reaches readers only through is_actionable and suppression_reason.
 
-v3 Changes (Classification Rewrite):
-- Switched from REGRESSION to CLASSIFICATION (predict direction, not price)
-- LightGBM Classifier + Logistic Regression ensemble (diverse model types)
-- Per-MARKET training (pools all tickers) instead of per-ticker (massively faster)
-- Both 3-day and 7-day horizons retained
-
-Differentiation from sibling repos (sqlserver_copilot / sqlserver_copilot_nse):
-- Those repos: 5-day horizon, GradientBoosting+RF+ExtraTrees+LogReg VotingClassifier
-- This repo: 3-day + 7-day horizons, LightGBM + LogReg, 11 trimmed features, sector training
-
-Schedule this to run daily via Windows Task Scheduler.
+Use --dry-run to run everything without storing.
 """
 
 import pandas as pd
@@ -63,6 +57,41 @@ def get_db_connection():
     )
     return pyodbc.connect(conn_str)
 
+# Shown in the log. The table has no version column: v5 rows are the ones with
+# prediction_date >= V5_START in streamlitapp_20251123_v2.py.
+MODEL_VERSION = 'v5'
+
+# Horizon the model is TRAINED on, in trading bars. Predictions are graded on
+# the last close within `days_ahead` = 7 CALENDAR days, which is ~5 bars. Until
+# v5 the target was 7 bars, so the model was graded on a horizon it never saw.
+TARGET_BARS = 5
+
+# Calendar days of price history to load. NASDAQ/NSE history starts in 2022.
+HISTORY_DAYS = {'NSE 500': 1900, 'NASDAQ 100': 1900, 'Forex': 1900}
+
+# Row cap per model fit (random sample; recency weights still apply). Keeps the
+# run inside its Task Scheduler slot now that full history is loaded.
+MAX_TRAIN_ROWS = 80_000
+MAX_RANK_TRAIN_ROWS = 400_000
+
+# Walk-forward validation: number of folds and trading dates per test fold.
+WF_FOLDS = 3
+WF_TEST_DATES = 60
+
+# LightGBM threads. More threads were SLOWER here on small pools.
+LGB_THREADS = 4
+
+# Cross-sectional rank model. When a market's gate is on, only the top/bottom
+# RANK_TAIL of the day's ranking is actionable, and only when the up/down call
+# agrees. Set a market to False to fall back to the confidence gate.
+#
+# Full-universe backtest, 2026-12-30: NSE passed the go-live rule (decile accuracy
+# 60.1% and 59.2% in the two periods), but only just after costs on liquid stocks.
+# NASDAQ failed: its spread after costs on liquid stocks was negative in both.
+RANK_GATE_ENABLED = {'NSE 500': True, 'NASDAQ 100': False, 'Forex': False}
+RANK_MARKETS = ('NSE 500', 'NASDAQ 100')   # 14 forex pairs are too few to rank
+RANK_TAIL = 0.10
+
 # Configuration
 MARKETS = {
     'NSE 500': {'table': 'nse_500_hist_data', 'symbol_col': 'ticker', 'company_col': 'company', 'rsi_table': 'nse_500_rsi_data', 'rsi_col': 'ticker'},
@@ -88,25 +117,19 @@ MIN_MARKET_SAMPLES = 5000  # Minimum pooled samples for per-market training
 CONFIDENCE_MIN = 5
 CONFIDENCE_MAX = 95
 
-# Phase 6: actionability threshold on calibrated confidence. A prediction is
-# tradeable when the model's own calibrated hit rate clears this bar.
+# Confidence gate for markets whose rank gate is off, and the fallback for a
+# market whose rank model could not be trained.
 #
-# PROVISIONAL. Measured out-of-fold on the NASDAQ Financial Services pool
-# (40,240 rows) after the target fix:
+# Since v5 confidence is calibrated P(graded correct), using the grader's own
+# rule: UP is right on any rise, DOWN on any fall. A coin flip is therefore
+# ~50, not the ~33 of the earlier 3-class scale, and the old 45.0 threshold
+# would admit almost everything.
 #
-#   directional (UP+DOWN) accuracy by calibrated-confidence quartile
-#     Q1 conf 34.2% -> 33.8%      Q3 conf 39.9% -> 37.6%
-#     Q2 conf 37.8% -> 36.8%      Q4 conf 49.3% -> 44.1%
-#
-# 45.0 is roughly the top-quartile boundary. Note this is a 3-class problem:
-# a directional call competes against a ~26-37% base rate, not 50%, because
-# FLAT absorbs ~37% of outcomes. Do NOT read these as coin-flip comparisons.
-#
-# Set the real value per market from the realized reliability curve once ~2
-# weeks of calibrated predictions have resolved. Do not tune it by guessing --
-# and re-check the volume it admits: 55.0 would have passed only 4.3% of
-# directional calls.
-ACTIONABLE_CONFIDENCE_MIN = 45.0
+# Backtest Jan-Dec 2026, points above the same-day base rate:
+#   NASDAQ  >=55: 0.0 (no edge)   >=60: +1.4 (t 2.8)   >=65: +2.7 (t 3.2)
+#   NSE     >=55: +1.5 (t 2.5)    >=60: +2.3 (t 2.8)
+#   Forex   >=55: +8.5 (t 1.9, only 81 calls, so weak evidence)
+ACTIONABLE_CONFIDENCE_MIN = {'NSE 500': 60.0, 'NASDAQ 100': 60.0, 'Forex': 55.0}
 
 # Magnitude sanity bounds.
 #
@@ -209,11 +232,16 @@ SELECTED_FEATURES_V4 = [
     'rel_strength',          # Return vs market index (relative momentum)
     'index_return_20d',      # 20-day cumulative index return (regime signal: +ve=bull, -ve=bear)
     'sector_momentum',       # Mean 20-day return of sector peers (cross-sectional momentum)
-    'sector_sentiment',      # SENTIMENT: Composite score from SQL Server sentiment tables
-    'sector_finbert',        # SENTIMENT: FinBERT financial NLP score
-    'sentiment_momentum_3d', # SENTIMENT: 3-day sentiment trend
-    'sentiment_vs_avg_30d',  # SENTIMENT: Sentiment vs 30-day baseline
 ]
+
+# Not used by the models since v5. The tables only start in Nov 2025 (NSE) and
+# Jan 2026 (NASDAQ), and in the Jul-Dec 2026 backtest they lowered top/bottom
+# decile accuracy: NSE 55.3 -> 53.0%, NASDAQ 52.2 -> 50.2%. To retest, add them
+# back to SELECTED_FEATURES_V4; loading switches on by itself.
+SENTIMENT_FEATURES = ['sector_sentiment', 'sector_finbert',
+                      'sentiment_momentum_3d', 'sentiment_vs_avg_30d']
+
+RANK_FEATURES = SELECTED_FEATURES_V4 + ['ret_5', 'mom_120']
 
 # =====================================================
 # V4 FIX 1: SECTOR MAPS FOR PER-SECTOR TRAINING
@@ -454,89 +482,68 @@ def get_top_stocks(conn, market, limit=50):
     else:
         return get_top_volume_stocks(conn, market, limit)
 
+def _read_by_ticker(conn, query, tickers, value_cols):
+    """
+    Stream a (ticker, trading_date, values...) query in chunks, keeping only
+    `tickers`. Full history is ~2.6M rows; fetching that as Python objects in
+    one go can exhaust memory on this machine.
+    """
+    wanted, parts = set(tickers), []
+    for chunk in pd.read_sql(query, conn, chunksize=200_000):
+        chunk = chunk[chunk['ticker'].isin(wanted)].copy()
+        chunk['trading_date'] = pd.to_datetime(chunk['trading_date'])
+        for c in value_cols:
+            chunk[c] = pd.to_numeric(chunk[c], errors='coerce')
+        chunk['ticker'] = pd.Categorical(chunk['ticker'], categories=sorted(wanted))
+        parts.append(chunk)
+    if not parts:
+        return pd.DataFrame(columns=['ticker', 'trading_date'] + value_cols)
+    return pd.concat(parts, ignore_index=True).sort_values(['ticker', 'trading_date'])
+
+
 def bulk_load_stock_data(conn, market, tickers):
     """
-    BULK load historical data for ALL tickers in one market.
-    Returns dict: {ticker: DataFrame}.
-    
-    Batches queries in chunks of 1500 to stay safely under SQL Server's 2100 parameter limit.
+    Load price history for a market. Returns {ticker: DataFrame}.
+
+    Scans by date and filters tickers in pandas. The previous `ticker IN (?, ...)`
+    form sent Unicode parameters against a VARCHAR column, which prevented index
+    use and made the load many times slower.
     """
     config = MARKETS[market]
-    BATCH_SIZE = 1500  # SQL Server max parameters is 2100; keep ample margin
-    
+    sym = config['symbol_col']
     log_message(f"  Bulk loading data for {len(tickers)} tickers...")
-    load_start = datetime.now()
-    
-    frames = []
-    for i in range(0, len(tickers), BATCH_SIZE):
-        batch = tickers[i:i + BATCH_SIZE]
-        placeholders = ','.join(['?' for _ in batch])
-        query = f"""
-        SELECT {config['symbol_col']} as ticker, trading_date, close_price, volume, high_price, low_price
+    start = datetime.now()
+    df_all = _read_by_ticker(conn, f"""
+        SELECT {sym} AS ticker, trading_date,
+               TRY_CAST(close_price AS FLOAT) AS close_price,
+               TRY_CAST(volume AS FLOAT)      AS volume,
+               TRY_CAST(high_price AS FLOAT)  AS high_price,
+               TRY_CAST(low_price AS FLOAT)   AS low_price
         FROM {config['table']}
-        WHERE {config['symbol_col']} IN ({placeholders})
-          AND trading_date >= DATEADD(day, -400, GETDATE())
-        ORDER BY {config['symbol_col']}, trading_date ASC
-        """
-        frames.append(pd.read_sql(query, conn, params=batch))
-    
-    df_all = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
-    load_elapsed = (datetime.now() - load_start).total_seconds()
-    log_message(f"  Loaded {len(df_all):,} rows in {load_elapsed:.1f}s")
-    
-    # Split into per-ticker DataFrames using groupby (O(n) vs O(n*m))
-    split_start = datetime.now()
+        WHERE trading_date >= DATEADD(day, -{int(HISTORY_DAYS[market])}, GETDATE())
+    """, tickers, ['close_price', 'volume', 'high_price', 'low_price'])
+    df_all = df_all[df_all['close_price'] > 0]
+    log_message(f"  Loaded {len(df_all):,} rows in {(datetime.now() - start).total_seconds():.1f}s")
+
     stock_data = {}
-    if not df_all.empty:
-        df_all = df_all.sort_values(['ticker', 'trading_date'])
-        for ticker, group in df_all.groupby('ticker'):
-            df = group.drop(columns=['ticker']).reset_index(drop=True)
-            if len(df) >= MIN_DATA_POINTS:
-                if len(df) > 1000:
-                    df = df.tail(1000).reset_index(drop=True)
-                stock_data[ticker] = df
-    
-    split_elapsed = (datetime.now() - split_start).total_seconds()
-    log_message(f"  Split into {len(stock_data)} ticker DataFrames in {split_elapsed:.1f}s")
-    
+    for ticker, group in df_all.groupby('ticker', observed=True):
+        if len(group) >= MIN_DATA_POINTS:
+            stock_data[ticker] = group.drop(columns=['ticker']).reset_index(drop=True)
+    log_message(f"  Split into {len(stock_data)} ticker DataFrames")
     return stock_data
 
 def bulk_load_rsi_data(conn, market, tickers):
-    """Bulk load pre-computed Wilder's RSI from materialized tables.
-    Returns dict: {ticker: DataFrame with [trading_date, RSI]}.
-    """
+    """Load pre-computed Wilder's RSI. Returns {ticker: DataFrame[trading_date, RSI]}."""
     config = MARKETS[market]
-    rsi_table = config['rsi_table']
-    rsi_col = config['rsi_col']
-    BATCH_SIZE = 1500  # SQL Server max parameters is 2100; keep ample margin
-    
-    log_message(f"  Bulk loading RSI for {len(tickers)} tickers...")
-    rsi_start = datetime.now()
-    
-    frames = []
-    for i in range(0, len(tickers), BATCH_SIZE):
-        batch = tickers[i:i + BATCH_SIZE]
-        placeholders = ','.join(['?' for _ in batch])
-        query = f"""
-        SELECT {rsi_col} as ticker, trading_date, RSI
-        FROM dbo.{rsi_table}
-        WHERE {rsi_col} IN ({placeholders})
-          AND trading_date >= DATEADD(day, -400, GETDATE())
-        ORDER BY {rsi_col}, trading_date ASC
-        """
-        frames.append(pd.read_sql(query, conn, params=batch))
-    
-    df_all = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
-    rsi_elapsed = (datetime.now() - rsi_start).total_seconds()
-    log_message(f"  RSI query returned {len(df_all):,} rows in {rsi_elapsed:.1f}s")
-    
-    # Use groupby instead of repeated boolean indexing (O(n) vs O(n*m))
-    rsi_by_ticker = {}
-    if not df_all.empty:
-        for ticker, group in df_all.groupby('ticker'):
-            rsi_by_ticker[ticker] = group[['trading_date', 'RSI']].copy()
-    
-    return rsi_by_ticker
+    start = datetime.now()
+    df_all = _read_by_ticker(conn, f"""
+        SELECT {config['rsi_col']} AS ticker, trading_date, RSI
+        FROM dbo.{config['rsi_table']}
+        WHERE trading_date >= DATEADD(day, -{int(HISTORY_DAYS[market])}, GETDATE())
+    """, tickers, ['RSI'])
+    df_all = df_all.drop_duplicates(['ticker', 'trading_date'])
+    log_message(f"  RSI query returned {len(df_all):,} rows in {(datetime.now() - start).total_seconds():.1f}s")
+    return {t: g[['trading_date', 'RSI']] for t, g in df_all.groupby('ticker', observed=True)}
 
 
 def calculate_technical_indicators_v4(df, rsi_df=None, market_index_returns=None):
@@ -640,7 +647,15 @@ def calculate_technical_indicators_v4(df, rsi_df=None, market_index_returns=None
         df['rel_strength']    = 0.0  # Neutral — no index data provided
         df['index_return_20d'] = 0.0  # Neutral — no index data
 
-    return df.dropna()
+    # Longer/shorter momentum for the rank model. ret_5 is 5-bar reversal.
+    df['ret_5'] = df['close_price'].pct_change(5)
+    df['mom_120'] = df['close_price'].pct_change(120)
+    df['mom_120'] = df['mom_120'].fillna(0.0)   # keep short-history tickers
+
+    # 20-bar average traded value, for liquidity checks. Not a model feature.
+    df['turnover_20'] = (df['close_price'] * df['volume']).rolling(20).mean()
+
+    return df.replace([np.inf, -np.inf], np.nan).dropna()
 
 # Phase 7 (2026-09-26): P(correct) calibrated PER PREDICTED CLASS.
 #
@@ -689,275 +704,254 @@ class PerClassCalibrator:
         return self.pooled is not None or bool(self.per_class)
 
 
+def add_forward_returns(df):
+    """
+    Add fwd_ret: the same-ticker return over the next TARGET_BARS bars.
+
+    The shift MUST be grouped by ticker. Pooled frames are sorted by date, so
+    consecutive rows are different companies and a bare shift() yields a
+    cross-company price ratio (live for months before 2026-09-03).
+    """
+    df['fwd_ret'] = (df.groupby('ticker')['close_price'].shift(-TARGET_BARS)
+                     / df['close_price'].replace(0, np.nan) - 1)
+    return df
+
+
+def training_rows(df):
+    """
+    Labelled rows that are safe to learn from. Drops rows with no known outcome
+    (np.where would label those FLAT) and rows whose features or outcome span a
+    price discontinuity such as an unadjusted split.
+    """
+    return df[_training_mask(df)]
+
+
+def _training_mask(df):
+    return (df['fwd_ret'].notna()
+            & df['fwd_ret'].between(-0.75, SPLIT_ARTIFACT_RETURN)
+            & (df['volatility_20'] < 0.35))
+
+
+def recency_weights(dates):
+    """Exponential recency weights by DATE, mean 1; newest is ~3.3x the oldest."""
+    codes = pd.factorize(dates, sort=True)[0]
+    w = np.exp(1.2 * (codes / max(codes.max(), 1) - 1))
+    return w / w.mean()
+
+
+def date_folds(dates, n_folds=WF_FOLDS, test_dates=WF_TEST_DATES, purge=TARGET_BARS + 1):
+    """
+    Walk-forward folds split on DATES. Yields (train_mask, test_mask).
+
+    Pooled frames hold hundreds of rows per date, so the old gap of 10 ROWS was
+    the same trading day and training labels overlapped the test window. Here
+    no training label can reach into the test period.
+    """
+    dates = pd.Series(np.asarray(dates))
+    uniq = np.sort(dates.unique())
+    test_dates = min(test_dates, len(uniq) // (2 * n_folds))
+    if test_dates < 5:
+        return
+    first = len(uniq) - n_folds * test_dates
+    for k in range(n_folds):
+        lo = first + k * test_dates
+        hi = lo + test_dates
+        if lo - purge < 60:
+            continue
+        test = (dates >= uniq[lo]) & (dates <= uniq[hi - 1])
+        train = dates < uniq[lo - purge]
+        yield train.values, test.values
+
+
+def graded_correct(pred_class, fwd_ret, band):
+    """Score predictions by the grader's rule (DIRECTION_CORRECT_SQL)."""
+    return np.where(pred_class == 2, fwd_ret > 0,
+           np.where(pred_class == 0, fwd_ret < 0, np.abs(fwd_ret) < band)).astype(float)
+
+
+def _subsample(n, cap, seed=42):
+    """Sorted row positions, at most `cap` of them."""
+    if n <= cap:
+        return np.arange(n)
+    return np.sort(np.random.RandomState(seed).choice(n, cap, replace=False))
+
+
+def _scale(scaler, X):
+    """Standardize and clip, so one broken feature value cannot dominate LogReg."""
+    return np.clip(scaler.transform(X), -8, 8)
+
+
+def _fit_direction_pair(X, y, w):
+    """Fit scaler + LightGBM + LogReg for the 3-class direction model."""
+    idx = _subsample(len(y), MAX_TRAIN_ROWS)
+    X, y, w = X[idx], y[idx], w[idx]
+    scaler = StandardScaler().fit(X)
+    Xs = _scale(scaler, X)
+    lgb_model = lgb.LGBMClassifier(
+        n_estimators=200, learning_rate=0.05, max_depth=6,
+        num_leaves=31, min_child_samples=20, subsample=0.8,
+        colsample_bytree=0.8, reg_alpha=0.1, reg_lambda=0.1,
+        class_weight='balanced', random_state=42, verbosity=-1, n_jobs=LGB_THREADS
+    ).fit(Xs, y, sample_weight=w)
+    lr_model = LogisticRegression(C=0.1, max_iter=500, class_weight='balanced',
+                                  random_state=42).fit(Xs, y, sample_weight=w)
+    return scaler, lgb_model, lr_model
+
+
 def train_sector_model(sector_df, days_ahead, market=None):
     """
-    FIX 2 + FIX 5: Train a classification model on ONE sector's pooled data.
-    Replaces train_market_model().
+    Train the UP/FLAT/DOWN model for one sector pool.
 
-    Phase 5: `market` selects the per-market FLAT band
-    (FLAT_THRESHOLD_7D_BY_MARKET) so the UP/FLAT/DOWN labels match each market's
-    realized volatility instead of a single global 1.5% band.
+    Walk-forward folds are split and purged by date. They set the ensemble
+    weights and fit the per-class calibrator, which estimates P(graded correct)
+    under the grader's own rule. The shipped model is then refitted on ALL
+    labelled rows; before v5 the newest 20% of history was never used.
 
-    Changes vs v3:
-      FIX 2: LightGBM is_unbalance=True (handles UP/DOWN class imbalance)
-      FIX 5: Walk-forward windows 2 → 5 (better OOS accuracy estimate)
-      FIX 6: Uses SELECTED_FEATURES_V4 (11 features, no correlated duplicates)
-
-    Phase 6: the walk-forward pass now scores the BLENDED ensemble rather than
-    averaging the two models' separate accuracies, and fits an isotonic
-    calibrator mapping winning-class probability -> P(correct) on the same
-    out-of-fold predictions. That calibrator is what produces model_confidence,
-    replacing the hand-tuned piecewise formula whose output turned out to carry
-    no information about accuracy (48-50% correct at every confidence level).
-
-    Returns:
-        (lgb_model, lr_model, scaler, wf_accuracy, lgb_weight, lr_weight, calibrator)
-        or a 7-tuple of None if insufficient data.
+    Returns (lgb_model, lr_model, scaler, wf_accuracy, lgb_weight, lr_weight,
+    calibrator), or seven Nones when there is too little data.
     """
     FAILED = (None,) * 7
-    df = sector_df.copy()
+    band = (FLAT_THRESHOLD_7D_BY_MARKET.get(market, FLAT_THRESHOLD_7D)
+            if days_ahead >= 7 else FLAT_THRESHOLD_3D)
 
-    # 3-class classification target: 2=UP, 1=FLAT, 0=DOWN (Phase 4C)
-    # Phase 5: per-market 7-day band (falls back to global default if unknown market).
-    if days_ahead >= 7:
-        flat_threshold = FLAT_THRESHOLD_7D_BY_MARKET.get(market, FLAT_THRESHOLD_7D)
-    else:
-        flat_threshold = FLAT_THRESHOLD_3D
+    if 'fwd_ret' not in sector_df.columns:
+        sector_df = add_forward_returns(sector_df.copy())
 
-    # CRITICAL (Phase 6): shift WITHIN each ticker.
-    #
-    # sector_df is pd.concat over every ticker in the sector, then sorted by
-    # trading_date (pool_sector_data), so consecutive rows are DIFFERENT
-    # companies on the same date. A bare .shift(-days_ahead) therefore produced
-    # price(other_company) / price(this_company) - 1, which is not a return at
-    # all. Measured on the NASDAQ Financial Services pool (99,312 rows):
-    #
-    #   - shift(-7) stayed within the same ticker on 1 row out of 99,312
-    #   - median |target| was 84.5% (max 923,634%) vs 2.6% for a real 7-day return
-    #   - FLAT collapsed to 0.9% of labels instead of ~39%
-    #   - labels matched the correct ones only 30.2% of the time
-    #   - label purity within a ticker was 74.6%, i.e. the "target" mostly
-    #     encoded which ticker the row belonged to
-    #
-    # Because ticker identity is inferable from the features, walk-forward
-    # accuracy looked healthy (~58%) while live predictions sat at ~49%. That
-    # gap -- not a stale artifact -- is why this model appeared to be a
-    # coin flip in production across all three markets.
-    #
-    # groupby('ticker') preserves each ticker's date ordering (sector_df is
-    # date-sorted and the sort is stable), so this is the same-ticker
-    # n-trading-days-ahead return.
-    if 'ticker' in df.columns:
-        future_ret = (df.groupby('ticker')['close_price'].shift(-days_ahead)
-                      / df['close_price'].replace(0, np.nan) - 1)
-    else:
-        # Single-ticker frame (no pooling) — a plain shift is already correct.
-        future_ret = df['close_price'].shift(-days_ahead) / df['close_price'].replace(0, np.nan) - 1
+    med = sector_df['fwd_ret'].abs().median()
+    if med > 0.25:
+        log_message(f"    TARGET SANITY CHECK FAILED: median |target| = {med*100:.1f}% - "
+                    f"the target is probably computed across ticker boundaries.", "ERROR")
 
-    df['target'] = np.where(future_ret > flat_threshold, 2,
-                   np.where(future_ret < -flat_threshold, 0, 1))
-    # np.where maps NaN to class 1, so an explicit notna filter is required --
-    # otherwise the last `days_ahead` rows of every ticker (the highest
-    # time-weighted ones) become fabricated FLAT labels.
-    df = df[future_ret.notna()]
-    df['target'] = df['target'].astype(int)
-
-    # Guard against the target silently becoming a cross-ticker price ratio
-    # again. A real n-day equity return has a median magnitude of a few percent;
-    # the corrupted version measured 84.5%. Cheap to check, and it fails loudly
-    # in the log rather than after months of ~chance live predictions.
-    _mag = future_ret.dropna().abs().median()
-    if _mag is not None and _mag > 0.25:
-        log_message(
-            f"    [{days_ahead}d] TARGET SANITY CHECK FAILED: median |target| = "
-            f"{_mag*100:.1f}% (expected <25% for a {days_ahead}-day return). "
-            f"The target is probably being computed across ticker boundaries — "
-            f"check that the shift is grouped by 'ticker'.", "ERROR"
-        )
-
+    df = training_rows(sector_df)
     if len(df) < MIN_SECTOR_SAMPLES:
         log_message(f"    [{days_ahead}d] Insufficient sector data ({len(df)} < {MIN_SECTOR_SAMPLES}), skipping", "WARNING")
         return FAILED
 
-    # FIX 6: Use only the 11 non-correlated features
     feature_cols = [f for f in SELECTED_FEATURES_V4 if f in df.columns]
     if len(feature_cols) < 7:
         log_message(f"    [{days_ahead}d] Only {len(feature_cols)} features available, skipping", "WARNING")
         return FAILED
 
-    X_all = df[feature_cols].values
-    y_all = df['target'].values
+    X = df[feature_cols].values
+    fwd = df['fwd_ret'].values
+    y = np.where(fwd > band, 2, np.where(fwd < -band, 0, 1))
+    dates = df['trading_date'].values
+    w = recency_weights(dates)
 
-    # Time-weighted sample weights (exponential recency)
-    n_samples = len(y_all)
-    time_positions = np.arange(n_samples) / n_samples
-    time_weights = np.exp(1.2 * (time_positions - 1))
-    time_weights = time_weights / time_weights.mean()
-
-    # FIX 5: Walk-forward with 5 windows (was 2)
-    n_windows = 5
-    purge_gap = max(days_ahead + 3, 8)
-    min_train = int(n_samples * 0.50)
-    window_size = max(80, (n_samples - min_train) // (n_windows + 1))
-
-    lgb_wf_scores = []   # Per-model scores for dynamic weighting (Phase 3)
-    lr_wf_scores  = []
-
-    # Phase 6: retain the raw out-of-fold probabilities so the blended ensemble
-    # can be scored and calibrated once the weights are known. Scoring the two
-    # models separately (the old approach) measured neither of the things that
-    # actually ships.
-    oof_lgb_proba = []
-    oof_lr_proba  = []
-    oof_y         = []
-
-    for w in range(n_windows):
-        train_end = min_train + w * window_size
-        test_start = train_end + purge_gap
-        test_end = min(test_start + window_size, n_samples)
-
-        if test_start >= n_samples or test_end <= test_start:
+    lgb_scores, lr_scores, oof_lgb, oof_lr, oof_fwd = [], [], [], [], []
+    for tr, te in date_folds(dates):
+        if tr.sum() < 500 or te.sum() < 50 or len(np.unique(y[tr])) < 3:
             continue
+        sc, m1, m2 = _fit_direction_pair(X[tr], y[tr], w[tr])
+        Xt = _scale(sc, X[te])
+        p1, p2 = m1.predict_proba(Xt), m2.predict_proba(Xt)
+        lgb_scores.append(np.mean(p1.argmax(1) == y[te]))
+        lr_scores.append(np.mean(p2.argmax(1) == y[te]))
+        oof_lgb.append(p1); oof_lr.append(p2); oof_fwd.append(fwd[te])
 
-        wf_X_train = X_all[:train_end]
-        wf_y_train = y_all[:train_end]
-        wf_X_test = X_all[test_start:test_end]
-        wf_y_test = y_all[test_start:test_end]
-        wf_weights = time_weights[:train_end]
+    lgb_avg = np.mean(lgb_scores) if lgb_scores else 0.5
+    lr_avg = np.mean(lr_scores) if lr_scores else 0.5
+    lgb_weight = float(np.clip(lgb_avg / (lgb_avg + lr_avg), 0.30, 0.70))
+    lr_weight = 1.0 - lgb_weight
 
-        scaler_wf = StandardScaler()
-        wf_X_train_s = scaler_wf.fit_transform(wf_X_train)
-        wf_X_test_s = scaler_wf.transform(wf_X_test)
-
-        # FIX 2: LightGBM with class_weight='balanced' (3-class; is_unbalance only works for binary)
-        try:
-            lgb_wf = lgb.LGBMClassifier(
-                n_estimators=200, learning_rate=0.05, max_depth=6,
-                num_leaves=31, min_child_samples=20, subsample=0.8,
-                colsample_bytree=0.8, reg_alpha=0.1, reg_lambda=0.1,
-                class_weight='balanced',   # Phase 4C: replaces is_unbalance for 3-class
-                random_state=42, verbosity=-1, n_jobs=-1
-            )
-            lgb_wf.fit(wf_X_train_s, wf_y_train, sample_weight=wf_weights)
-            lgb_p = lgb_wf.predict_proba(wf_X_test_s)
-            lgb_wf_scores.append(np.mean(np.argmax(lgb_p, axis=1) == wf_y_test))
-        except Exception as e:
-            log_message(f"    LGB WF error: {e}", "WARNING")
-            lgb_p = None
-
-        try:
-            lr_wf = LogisticRegression(C=0.1, max_iter=500, class_weight='balanced', random_state=42)
-            lr_wf.fit(wf_X_train_s, wf_y_train, sample_weight=wf_weights)
-            lr_p = lr_wf.predict_proba(wf_X_test_s)
-            lr_wf_scores.append(np.mean(np.argmax(lr_p, axis=1) == wf_y_test))
-        except Exception as e:
-            log_message(f"    LR WF error: {e}", "WARNING")
-            lr_p = None
-
-        # Only keep folds where both models produced probabilities — a blended
-        # score built from one model on some folds and two on others is not a
-        # measurement of anything.
-        if lgb_p is not None and lr_p is not None and lgb_p.shape == lr_p.shape:
-            oof_lgb_proba.append(lgb_p)
-            oof_lr_proba.append(lr_p)
-            oof_y.append(wf_y_test)
-
-    # Compute dynamic ensemble weights from per-model walk-forward accuracy (Phase 3)
-    # Each model's weight = its WF accuracy share, clamped to [0.30, 0.70].
-    lgb_avg = np.mean(lgb_wf_scores) if lgb_wf_scores else 0.60
-    lr_avg  = np.mean(lr_wf_scores)  if lr_wf_scores  else 0.40
-    _total  = lgb_avg + lr_avg
-    lgb_weight = max(0.30, min(0.70, lgb_avg / _total)) if _total > 0 else 0.60
-    lr_weight  = 1.0 - lgb_weight
-
-    # Phase 6: score and calibrate the BLEND that actually ships.
-    calibrator = None
-    if oof_y:
-        blend_proba = (lgb_weight * np.vstack(oof_lgb_proba)
-                       + lr_weight * np.vstack(oof_lr_proba))
-        y_oof       = np.concatenate(oof_y)
-        pred_class  = np.argmax(blend_proba, axis=1)
-        win_proba   = blend_proba[np.arange(len(pred_class)), pred_class]
-        was_correct = (pred_class == y_oof).astype(float)
-
+    calibrator, wf_accuracy = None, 50.0
+    if oof_fwd:
+        blend = lgb_weight * np.vstack(oof_lgb) + lr_weight * np.vstack(oof_lr)
+        pred_class = blend.argmax(1)
+        win_proba = blend.max(1)
+        was_correct = graded_correct(pred_class, np.concatenate(oof_fwd), band)
         wf_accuracy = float(was_correct.mean() * 100)
 
-        # Map winning-class probability -> P(correct). Isotonic is the right
-        # choice here: monotone but free-form, so it can express "this model's
-        # 0.45 means 52% correct" without assuming a parametric shape.
-        # Needs both outcomes present, or the fit is a constant.
-        pooled_cal = None
-        if len(was_correct) >= 50 and 0 < was_correct.sum() < len(was_correct):
-            try:
-                pooled_cal = IsotonicRegression(
-                    y_min=0.02, y_max=0.98, out_of_bounds='clip'
-                ).fit(win_proba, was_correct)
-            except Exception as e:
-                log_message(f"    Calibrator fit failed: {e} — falling back to WF accuracy", "WARNING")
+        def _iso(prob, ok):
+            if len(ok) < PerClassCalibrator.MIN_PER_CLASS or not (0 < ok.sum() < len(ok)):
+                return None
+            return IsotonicRegression(y_min=0.02, y_max=0.98, out_of_bounds='clip').fit(prob, ok)
 
-        # Phase 7: one isotonic map per predicted class. A class with too few
-        # out-of-fold rows, or with only one outcome present (isotonic would fit
-        # a constant), is left out and falls back to the pooled map.
         per_class = {}
         for cls_idx in (0, 1, 2):
-            m = (pred_class == cls_idx)
-            n_cls = int(m.sum())
-            if n_cls < PerClassCalibrator.MIN_PER_CLASS:
-                continue
-            yc = was_correct[m]
-            if not (0 < yc.sum() < len(yc)):
-                continue
-            try:
-                per_class[cls_idx] = IsotonicRegression(
-                    y_min=0.02, y_max=0.98, out_of_bounds='clip'
-                ).fit(win_proba[m], yc)
-            except Exception as e:
-                log_message(f"    Per-class calibrator fit failed for class {cls_idx}: {e}", "WARNING")
+            m = pred_class == cls_idx
+            cal = _iso(win_proba[m], was_correct[m])
+            if cal is not None:
+                per_class[cls_idx] = cal
+        pooled = _iso(win_proba, was_correct)
+        if pooled is not None or per_class:
+            calibrator = PerClassCalibrator(pooled=pooled, per_class=per_class)
 
-        if pooled_cal is not None or per_class:
-            calibrator = PerClassCalibrator(pooled=pooled_cal, per_class=per_class)
-    else:
-        wf_accuracy = float(np.mean(lgb_wf_scores + lr_wf_scores) * 100) if (lgb_wf_scores or lr_wf_scores) else 50.0
+    scaler, lgb_model, lr_model = _fit_direction_pair(X, y, w)
 
-    # Train final models on 80% of data (time-ordered)
-    train_end_final = int(n_samples * 0.80)
-    X_train = X_all[:train_end_final]
-    y_train = y_all[:train_end_final]
-    weights_train = time_weights[:train_end_final]
-    X_test = X_all[train_end_final:]
-    y_test = y_all[train_end_final:]
-
-    scaler = StandardScaler()
-    X_train_scaled = scaler.fit_transform(X_train)
-    X_test_scaled = scaler.transform(X_test)
-
-    # FIX 2: Final LightGBM with class_weight='balanced' (3-class)
-    lgb_model = lgb.LGBMClassifier(
-        n_estimators=200, learning_rate=0.05, max_depth=6,
-        num_leaves=31, min_child_samples=20, subsample=0.8,
-        colsample_bytree=0.8, reg_alpha=0.1, reg_lambda=0.1,
-        class_weight='balanced',   # Phase 4C: replaces is_unbalance for 3-class
-        random_state=42, verbosity=-1, n_jobs=-1
-    )
-    lgb_model.fit(X_train_scaled, y_train, sample_weight=weights_train)
-
-    lr_model = LogisticRegression(C=0.1, max_iter=500, class_weight='balanced', random_state=42)
-    lr_model.fit(X_train_scaled, y_train, sample_weight=weights_train)
-
-    lgb_test_acc = np.mean(lgb_model.predict(X_test_scaled) == y_test) * 100 if len(y_test) > 0 else 0
-    lr_test_acc = np.mean(lr_model.predict(X_test_scaled) == y_test) * 100 if len(y_test) > 0 else 0
-
-    log_message(f"    [{days_ahead}d] Trained on {len(X_train):,} samples | "
-                f"WF acc (blended, 5-fold): {wf_accuracy:.1f}% | "
-                f"Test: LGB={lgb_test_acc:.1f}%, LR={lr_test_acc:.1f}% | "
+    log_message(f"    [{days_ahead}d] Trained on {min(len(y), MAX_TRAIN_ROWS):,} of {len(y):,} rows | "
+                f"WF graded acc ({len(oof_fwd)} folds): {wf_accuracy:.1f}% | "
                 f"Weights: LGB={lgb_weight:.2f}, LR={lr_weight:.2f} | "
                 f"Calibrator: {'fitted' if calibrator is not None else 'NONE (fallback)'}")
-
-    if calibrator is not None:
-        log_reliability(calibrator, win_proba, was_correct, days_ahead,
-                        pred_class=pred_class)
+    if calibrator is not None and calibrator.pooled is not None:
+        log_reliability(calibrator, win_proba, was_correct, days_ahead, pred_class=pred_class)
 
     return lgb_model, lr_model, scaler, wf_accuracy, lgb_weight, lr_weight, calibrator
+
+
+def train_rank_model(market_df):
+    """
+    Train one market-wide model of whether a stock beats that day's median
+    forward return. Returns (scaler, lgb_model, lr_model), or None.
+    """
+    # Copy only the sampled rows: a full copy of 2.5M rows makes this PC swap.
+    rows = np.flatnonzero(_training_mask(market_df).values)
+    if len(rows) < MIN_MARKET_SAMPLES:
+        return None
+    fwd = pd.Series(market_df['fwd_ret'].values[rows])
+    excess = fwd - fwd.groupby(market_df['trading_date'].values[rows]).transform('median')
+    idx = _subsample(len(rows), MAX_RANK_TRAIN_ROWS)
+    X = np.column_stack([market_df[f].values[rows[idx]] for f in RANK_FEATURES])
+    y = (excess.values[idx] > 0).astype(int)
+    scaler = StandardScaler().fit(X)
+    Xs = _scale(scaler, X)
+    lgb_model = lgb.LGBMClassifier(
+        n_estimators=120, learning_rate=0.03, num_leaves=15, min_child_samples=300,
+        subsample=0.8, colsample_bytree=0.8, reg_lambda=5,
+        random_state=42, verbosity=-1, n_jobs=LGB_THREADS
+    ).fit(Xs, y)
+    lr_model = LogisticRegression(C=0.1, max_iter=300).fit(Xs, y)
+    return scaler, lgb_model, lr_model
+
+
+def rank_raw_score(rank_model, X):
+    """Blended P(beats the market median) for a feature matrix."""
+    scaler, lgb_model, lr_model = rank_model
+    Xs = _scale(scaler, X)
+    return (lgb_model.predict_proba(Xs)[:, 1] + lr_model.predict_proba(Xs)[:, 1]) / 2
+
+
+def relative_label(rank_score):
+    """OUTPERFORM / UNDERPERFORM / NEUTRAL from a 0-1 rank (None if unranked)."""
+    if rank_score is None:
+        return None
+    if rank_score > 1 - RANK_TAIL:
+        return 'OUTPERFORM'
+    if rank_score <= RANK_TAIL:
+        return 'UNDERPERFORM'
+    return 'NEUTRAL'
+
+
+def decide_actionable(market, predicted_direction, confidence, relative, price_suspect,
+                      stale, immaterial):
+    """Return a suppression reason, or None when the row is actionable. First match wins."""
+    if price_suspect:
+        return 'PRICE_ARTIFACT'
+    if stale:
+        return 'STALE_BAR'
+    if predicted_direction == 'FLAT':
+        return 'FLAT'
+    if immaterial:
+        return 'IMMATERIAL'
+    if RANK_GATE_ENABLED.get(market) and relative is not None:
+        if relative == 'NEUTRAL':
+            return 'RANK_NEUTRAL'
+        if (relative == 'OUTPERFORM') != (predicted_direction == 'UP'):
+            return 'RANK_CONFLICT'
+        return None
+    if confidence < ACTIONABLE_CONFIDENCE_MIN[market]:
+        return 'LOW_CONFIDENCE'
+    return None
 
 
 def log_reliability(calibrator, win_proba, was_correct, days_ahead, n_bins=5,
@@ -1041,7 +1035,7 @@ def predict_for_ticker_v4(ticker_df, lgb_model, lr_model, scaler, wf_accuracy, d
         return None, None, None, None, False
 
     latest = ticker_df[feature_cols].iloc[-1:].values
-    latest_scaled = scaler.transform(latest)
+    latest_scaled = _scale(scaler, latest)
 
     # Ensemble: dynamic weights from walk-forward per-model accuracy (Phase 3)
     lgb_proba = lgb_model.predict_proba(latest_scaled)[0]   # shape: [n_classes]
@@ -1073,7 +1067,7 @@ def predict_for_ticker_v4(ticker_df, lgb_model, lr_model, scaler, wf_accuracy, d
     # so a 5-95pct clip barely moves the estimate (ALIT 988% -> 973%). MAD
     # tolerates up to 50% contamination and returns a sensible 16.7%.
     # 1.4826 rescales MAD to be consistent with std under normality.
-    recent_returns = ticker_df['close_price'].pct_change(days_ahead).dropna().tail(60)
+    recent_returns = ticker_df['close_price'].pct_change(TARGET_BARS).dropna().tail(60)
     if len(recent_returns) > 10:
         med = recent_returns.median()
         vol_estimate = 1.4826 * (recent_returns - med).abs().median()
@@ -1288,7 +1282,7 @@ def calibrate_flat_threshold(market, all_stock_data, days_ahead=7):
         abs_rets = []
         for df in all_stock_data.values():
             if 'close_price' in df and len(df) > days_ahead + 30:
-                r = df['close_price'].astype(float).pct_change(days_ahead).abs().dropna()
+                r = df['close_price'].astype(float).tail(275).pct_change(TARGET_BARS).abs().dropna()
                 if len(r):
                     abs_rets.append(r.median())
         if not abs_rets:
@@ -1495,9 +1489,12 @@ def pool_sector_data(sector_tickers, all_stock_data, rsi_by_ticker=None,
         if len(df) < 100:
             continue
 
-        ticker_latest[ticker] = df
+        ticker_latest[ticker] = df.tail(300).reset_index(drop=True)
 
         df_copy = df.copy()
+        floats = [c for c in df_copy.columns if c in SELECTED_FEATURES_V4 or c in RANK_FEATURES]
+        df_copy[floats] = df_copy[floats].astype('float32')
+        df_copy = df_copy.drop(columns=['high_price', 'low_price', 'volume'])
         df_copy['ticker'] = ticker
         all_frames.append(df_copy)
 
@@ -1530,7 +1527,7 @@ def pool_sector_data(sector_tickers, all_stock_data, rsi_by_ticker=None,
         df['sector_momentum'] = df['sector_momentum'].ffill().fillna(0.0)
         ticker_latest[ticker] = df
 
-    return sector_df, ticker_latest
+    return add_forward_returns(sector_df), ticker_latest
 
 def load_existing_predictions(cursor, market):
     """
@@ -1695,7 +1692,18 @@ def update_actual_prices(conn):
 
     return True
 
-def run_daily_predictions(markets_filter=None):
+def _report_dry_run(market, rows):
+    """Log what a run would have stored."""
+    d = pd.DataFrame(rows, columns=['ticker', 'direction', 'confidence', 'rank', 'relative', 'reason'])
+    d['reason'] = d['reason'].fillna('ACTIONABLE').str.split('/').str[0]
+    log_message(f"  DRY RUN {market}: {len(d)} rows, directions {d['direction'].value_counts().to_dict()}")
+    log_message(f"  DRY RUN {market}: outcomes {d['reason'].value_counts().to_dict()}")
+    if d['rank'].notna().any():
+        log_message(f"  DRY RUN {market}: ranks {d['rank'].min():.4f}-{d['rank'].max():.4f}, "
+                    f"{d['rank'].isna().sum()} unranked, relative {d['relative'].value_counts().to_dict()}")
+
+
+def run_daily_predictions(markets_filter=None, dry_run=False):
     """
     Main function: per-MARKET classification training + per-ticker prediction.
     
@@ -1717,7 +1725,7 @@ def run_daily_predictions(markets_filter=None):
         markets_to_process = MARKETS
     
     log_message("=" * 80)
-    log_message("Starting Daily AI Direction Prediction Job (v4 - Classification + Sector Training)")
+    log_message(f"Starting Daily AI Direction Prediction Job ({MODEL_VERSION})")
     log_message(f"Markets: {', '.join(markets_to_process.keys())}")
     log_message(f"Models: LightGBM + Logistic Regression (per-sector training)")
     log_message(f"Features: {len(SELECTED_FEATURES_V4)} selected indicators")
@@ -1730,8 +1738,12 @@ def run_daily_predictions(markets_filter=None):
     cursor = conn.cursor()
     
     # Step 1: Update actual prices for past predictions
-    log_message("Step 1: Updating actual prices for past predictions...")
-    backfill_ok = update_actual_prices(conn)
+    if dry_run:
+        log_message("DRY RUN: nothing will be written to the database")
+        backfill_ok = True
+    else:
+        log_message("Step 1: Updating actual prices for past predictions...")
+        backfill_ok = update_actual_prices(conn)
 
     total_predictions = 0
     total_suppressed = 0
@@ -1755,50 +1767,56 @@ def run_daily_predictions(markets_filter=None):
         stocks = get_top_stocks(conn, market, MAX_STOCKS_PER_MARKET)
         log_message(f"  Found {len(stocks)} stocks to analyze")
 
-        # Skip tickers with no new data
-        tickers_with_updates = get_tickers_with_new_data(conn, market)
-        original_count = len(stocks)
-        stocks = stocks[stocks['ticker'].isin(tickers_with_updates)]
-        skipped_unchanged = original_count - len(stocks)
+        # Only tickers with a new bar get a row today, but the models always train
+        # and rank on the WHOLE market: a rank among a handful of late-arriving
+        # tickers would be meaningless.
+        universe = stocks
+        if not dry_run:
+            stocks = stocks[stocks['ticker'].isin(get_tickers_with_new_data(conn, market))]
+        skipped_unchanged = len(universe) - len(stocks)
         total_skipped_unchanged += skipped_unchanged
-        if skipped_unchanged > 0:
-            log_message(f"  Skipped {skipped_unchanged} tickers with no new data")
-        log_message(f"  {len(stocks)} tickers to process")
+        log_message(f"  {len(stocks)} tickers to predict ({skipped_unchanged} have no new data)")
 
         if len(stocks) == 0:
             log_message(f"  {market} complete: No tickers need predictions")
             continue
 
-        # Build ticker → company_name lookup
+        to_predict = set(stocks['ticker'])
         ticker_company = dict(zip(stocks['ticker'], stocks['company_name']))
 
-        # Bulk load all stock data
-        ticker_list = stocks['ticker'].tolist()
+        ticker_list = universe['ticker'].tolist()
         all_stock_data = bulk_load_stock_data(conn, market, ticker_list)
-        tickers_with_data = len(all_stock_data)
-        total_skipped_data += len(ticker_list) - tickers_with_data
-        log_message(f"  {tickers_with_data} tickers have sufficient data (>= {MIN_DATA_POINTS} rows)")
+        total_skipped_data += len(to_predict - set(all_stock_data))
+        log_message(f"  {len(all_stock_data)} tickers have sufficient data (>= {MIN_DATA_POINTS} rows)")
+        if not all_stock_data:
+            log_message(f"  {market}: no price history loaded", "ERROR")
+            errors += len(to_predict)
+            continue
 
-        # Phase 5: calibrate the per-market FLAT band from realized 7-day volatility
+        # The market's newest bar. Tickers behind it are predicted for the record
+        # but are not tradeable and are left out of the ranking.
+        last_bars = pd.Series({t: d['trading_date'].iloc[-1] for t, d in all_stock_data.items()})
+        latest_bar = last_bars.mode().max()
+        stale_tickers = set(last_bars[last_bars < latest_bar].index)
+        log_message(f"  Latest bar {latest_bar.date()}; {len(stale_tickers)} tickers are behind it")
+
         for _days in PREDICTION_DAYS:
             calibrate_flat_threshold(market, all_stock_data, _days)
 
-        # Bulk preload active learning history
         all_performance_history = {}
         if USE_ACTIVE_LEARNING:
             all_performance_history = bulk_load_performance_history(conn, market)
             log_message(f"  Loaded active learning history for {len(all_performance_history)} tickers")
 
-        # Bulk load pre-computed Wilder's RSI
+        index_returns = load_index_returns(conn, market, all_stock_data)
         rsi_by_ticker = bulk_load_rsi_data(conn, market, ticker_list)
         log_message(f"  Loaded Wilder's RSI for {len(rsi_by_ticker)} tickers")
 
-        # Load market index returns for rel_strength feature (safe fallback to None)
-        index_returns = load_index_returns(conn, market)
-
         # Load sector sentiment from SQL Server sentiment tables
-        all_sentiment = load_sentiment_data(conn, market)
-        log_message(f"  Loaded sentiment for {len(all_sentiment)} sectors from DB")
+        all_sentiment = {}
+        if set(SENTIMENT_FEATURES) & set(SELECTED_FEATURES_V4):
+            all_sentiment = load_sentiment_data(conn, market)
+            log_message(f"  Loaded sentiment for {len(all_sentiment)} sectors from DB")
 
         # Preload today's existing predictions (1 query instead of ~4500)
         existing_predictions = load_existing_predictions(cursor, market)
@@ -1811,6 +1829,7 @@ def run_daily_predictions(markets_filter=None):
 
         market_predictions = 0
         market_suppressed = 0
+        dry_rows = []
 
         def train_predict_pool(pool_label, sector_df, ticker_latest):
             """Train the per-sector ensemble and emit predictions for one pool.
@@ -1839,6 +1858,8 @@ def run_daily_predictions(markets_filter=None):
                         if days_ahead >= 7 else FLAT_THRESHOLD_3D)
 
                 for ticker, ticker_df in ticker_latest.items():
+                    if ticker not in to_predict:
+                        continue
                     # Every ticker still gets a daily row; the regime is recorded
                     # as metadata but no longer decides actionability (see below).
                     regime = classify_market_regime(ticker_df)
@@ -1866,46 +1887,15 @@ def run_daily_predictions(markets_filter=None):
                                     confidence, 'Ensemble', perf_hist
                                 )
 
-                        # Phase 6: actionability is now gated on calibrated
-                        # confidence, not on classify_market_regime(). The regime
-                        # gate was measured to have no discriminating power:
-                        # NASDAQ actionable 48.8% vs suppressed 49.0%, NSE 48.8%
-                        # vs 48.1% -- it suppressed ~60% of NSE rows for nothing.
-                        # FLAT is kept out of the signal feed because "expect no
-                        # move" is not a buy/sell instruction -- NOT because it
-                        # is weak. Post-target-fix it is in fact the model's
-                        # strongest class (+16.3pp lift overall, +51.1pp in the
-                        # top confidence quartile, 88.5% accurate there). If a
-                        # volatility or options strategy is ever added, read
-                        # high-confidence FLAT rows from is_actionable=0 /
-                        # suppression_reason='FLAT' rather than discarding them.
-                        # PRICE_ARTIFACT is checked FIRST: a corrupt price series
-                        # invalidates the features the direction call is built
-                        # from, so a confident-looking prediction on such a
-                        # ticker is the most dangerous kind. Previously these
-                        # leaked through as actionable (58 rows since Aug 1,
-                        # including AMIX +518% and BANL +361% surfacing as
-                        # legitimate picks).
-                        # IMMATERIAL: the instrument's own expected move is
-                        # smaller than what this market treats as "no move".
-                        # `band` is the calibrated FLAT threshold — 0.5x the
-                        # median absolute n-day move — so it is already this
-                        # market's definition of materiality. A directional call
-                        # below it is noise dressed as a signal: USDHKD is
-                        # pegged and predicted -0.051% on Sep 2, sixteen times
-                        # under the 0.8% Forex band, yet shipped as actionable.
+                        # IMMATERIAL: the expected move is smaller than what this
+                        # market treats as "no move" (e.g. the pegged USDHKD).
                         immaterial = abs(predicted_change_pct) < band * 100
-
-                        if price_suspect:
-                            suppressed, reason = True, 'PRICE_ARTIFACT'
-                        elif predicted_direction == 'FLAT':
-                            suppressed, reason = True, 'FLAT'
-                        elif immaterial:
-                            suppressed, reason = True, 'IMMATERIAL'
-                        elif confidence < ACTIONABLE_CONFIDENCE_MIN:
-                            suppressed, reason = True, 'LOW_CONFIDENCE'
-                        else:
-                            suppressed, reason = False, None
+                        rank_score = rank_scores.get(ticker)
+                        relative = relative_label(rank_score)
+                        reason = decide_actionable(
+                            market, predicted_direction, confidence, relative,
+                            price_suspect, ticker in stale_tickers, immaterial)
+                        suppressed = reason is not None
 
                         # Regime rides along as an audit trail so B3 can measure
                         # whether it ever had signal -- it no longer gates.
@@ -1915,7 +1905,10 @@ def run_daily_predictions(markets_filter=None):
                         current_price = float(ticker_df['close_price'].iloc[-1])
                         company_name = ticker_company.get(ticker, ticker)
 
-                        inserted = store_prediction(
+                        if dry_run:
+                            dry_rows.append((ticker, predicted_direction, confidence, rank_score,
+                                             relative, reason))
+                        inserted = dry_run or store_prediction(
                             cursor, market, ticker, company_name, days_ahead, 'Ensemble',
                             current_price, predicted_change_pct / 100.0, confidence,
                             existing_predictions=existing_predictions,
@@ -1939,49 +1932,55 @@ def run_daily_predictions(markets_filter=None):
                         log_message(f"      Error predicting {ticker}: {str(e)}", "ERROR")
             return stored
 
-        # Phase 5: tickers from any sector too small to train on their own are
-        # accumulated and trained together as one fallback pool, so no ticker is
-        # silently dropped (replaces the old per-sector `continue` skip).
-        fallback_tickers = []
-
+        # Build every pool first: the rank model needs the whole market before
+        # any row can be stored. Sectors too small to train alone are combined
+        # into one fallback pool so no ticker is silently dropped.
+        pools, fallback_tickers = [], []
         for sector_name, sector_tickers in sector_groups.items():
-            log_message(f"  Sector: {sector_name} ({len(sector_tickers)} tickers)")
-
-            # FIX 1: Pool only sector tickers (with sentiment)
-            pool_start = datetime.now()
             sector_df, ticker_latest = pool_sector_data(
                 sector_tickers, all_stock_data, rsi_by_ticker, index_returns,
                 sector_sentiment_df=all_sentiment.get(sector_name)
             )
-            pool_elapsed = (datetime.now() - pool_start).total_seconds()
-            log_message(f"    Pooled {len(sector_df):,} rows from {len(ticker_latest)} tickers in {pool_elapsed:.1f}s")
-
+            log_message(f"  Sector {sector_name}: {len(sector_df):,} rows from {len(ticker_latest)} tickers")
             if len(sector_df) < MIN_SECTOR_SAMPLES:
-                log_message(f"    {sector_name} below {MIN_SECTOR_SAMPLES} samples "
-                            f"({len(sector_df)}) — deferring {len(sector_tickers)} tickers to fallback pool")
+                log_message(f"    below {MIN_SECTOR_SAMPLES} rows - moved to the fallback pool")
                 fallback_tickers.extend(sector_tickers)
                 continue
+            pools.append((sector_name, sector_df, ticker_latest))
 
-            train_predict_pool(sector_name, sector_df, ticker_latest)
-
-        # Phase 5: train the combined fallback pool once (mixed sectors, no sector
-        # sentiment). Only runs if at least one sector was too thin to train alone.
         if fallback_tickers:
-            log_message(f"  Fallback pool: {len(fallback_tickers)} tickers from under-sized sectors")
             fb_df, fb_latest = pool_sector_data(
                 fallback_tickers, all_stock_data, rsi_by_ticker, index_returns,
                 sector_sentiment_df=None
             )
             if len(fb_df) >= MIN_SECTOR_SAMPLES:
-                train_predict_pool('FALLBACK_POOL', fb_df, fb_latest)
+                pools.append(('FALLBACK_POOL', fb_df, fb_latest))
             else:
-                log_message(f"    Fallback pool still below {MIN_SECTOR_SAMPLES} "
-                            f"({len(fb_df)}) — skipping", "WARNING")
+                log_message(f"  Fallback pool still below {MIN_SECTOR_SAMPLES} ({len(fb_df)}) - skipping", "WARNING")
 
-        # Free memory
-        del all_stock_data
+        del all_stock_data, rsi_by_ticker
 
-        conn.commit()
+        rank_scores = {}
+        if market in RANK_MARKETS and pools:
+            cols = ['ticker', 'trading_date', 'fwd_ret'] + RANK_FEATURES
+            rank_model = train_rank_model(pd.concat([p[1][cols] for p in pools], ignore_index=True))
+            if rank_model is None:
+                log_message("  Rank model: not enough data - no rank scores today", "WARNING")
+            else:
+                latest = {t: d[RANK_FEATURES].iloc[-1] for _, _, tl in pools for t, d in tl.items()
+                          if t not in stale_tickers}
+                raw = rank_raw_score(rank_model, np.vstack([v.values for v in latest.values()]).astype(float))
+                rank_scores = pd.Series(raw, index=list(latest)).rank(pct=True).to_dict()
+                log_message(f"  Rank model: scored {len(rank_scores)} tickers "
+                            f"(gate {'ON' if RANK_GATE_ENABLED.get(market) else 'OFF'})")
+
+        while pools:
+            train_predict_pool(*pools.pop(0))   # pop so each pool's memory is released
+
+        if dry_run:
+            _report_dry_run(market, dry_rows)
+        else:
+            conn.commit()
         market_elapsed = (datetime.now() - market_start).total_seconds()
         log_message(f"  {market} complete: {market_predictions} predictions "
                     f"({market_predictions - market_suppressed} actionable + "
@@ -1997,7 +1996,7 @@ def run_daily_predictions(markets_filter=None):
     elapsed = (datetime.now() - start_time).total_seconds()
     log_message("")
     log_message("=" * 80)
-    log_message(f"Daily Direction Prediction Job (v4) Completed!")
+    log_message(f"Daily Direction Prediction Job ({MODEL_VERSION}) Completed!")
     log_message(f"  Total Predictions Generated: {total_predictions}")
     log_message(f"    Actionable:                {total_predictions - total_suppressed}")
     log_message(f"    Suppressed (FLAT/low-conf):{total_suppressed}")
@@ -2031,46 +2030,33 @@ def run_daily_predictions(markets_filter=None):
 
     return backfill_ok and run_ok
 
-def load_index_returns(conn, market):
+def load_index_returns(conn, market, all_stock_data):
     """
-    Load market index daily returns from SQL Server for the rel_strength feature.
+    Daily market return (a fraction) for rel_strength and index_return_20d.
 
-    Requires a table: market_index_data (index_name, trading_date, close_price)
-    Suggested index symbols:
-        NSE 500    → 'NIFTY50'
-        NASDAQ 100 → 'NDX'
-        Forex      → 'DXY'
-
-    Returns a pd.Series indexed by trading_date, or None if table/data not available.
-    rel_strength defaults to 0.0 (neutral) when None is returned — safe fallback.
+    Until v5 this read market_index_data, a table that never existed, and its
+    bare except hid that: both features were constant zero in every market.
+    NASDAQ/NSE use the median return of the universe; Forex uses the dollar index.
     """
-    index_map = {
-        'NSE 500':    'NIFTY50',
-        'NASDAQ 100': 'NDX',
-        'Forex':      'DXY',
-    }
-
-    index_name = index_map.get(market)
-    if not index_name:
-        return None
-
-    try:
-        query = """
-            SELECT trading_date, close_price
-            FROM market_index_data
-            WHERE index_name = ?
-              AND trading_date >= DATEADD(day, -400, GETDATE())
-            ORDER BY trading_date ASC
-        """
-        df = pd.read_sql(query, conn, params=[index_name])
-        if df.empty:
+    if market == 'Forex':
+        try:
+            df = pd.read_sql("SELECT trading_date, dxy_return_1d AS r FROM dbo.market_context_daily "
+                             "WHERE dxy_return_1d IS NOT NULL ORDER BY trading_date", conn)
+        except Exception as e:
+            log_message(f"  Dollar index load failed ({e}) - rel_strength will be zero", "WARNING")
             return None
-        df['trading_date'] = pd.to_datetime(df['trading_date'])
-        df = df.set_index('trading_date')
-        return df['close_price'].pct_change().dropna()
-    except Exception:
-        # Table doesn't exist yet — safe fallback, rel_strength defaults to 0
+        s = pd.Series(df['r'].astype(float).values / 100.0, index=pd.to_datetime(df['trading_date']))
+    else:
+        rets = pd.concat([d.set_index('trading_date')['close_price'].pct_change()
+                          for d in all_stock_data.values()])
+        s = rets.groupby(level=0).median().dropna()
+    s = s[~s.index.duplicated()].sort_index()
+    if s.empty or s.std() == 0:
+        log_message(f"  No usable index returns for {market} - rel_strength will be zero", "WARNING")
         return None
+    s.index.name = 'trading_date'
+    log_message(f"  Market index returns: {len(s)} days to {s.index[-1].date()}")
+    return s
 
 
 def run_correlation_check(all_stock_data, rsi_by_ticker=None, sample_n=5):
@@ -2173,10 +2159,12 @@ if __name__ == "__main__":
         help='Market(s) to process. E.g.: --market "NSE 500" or --market "NASDAQ 100". Default: all.',
         default=None
     )
+    parser.add_argument('--dry-run', action='store_true',
+                        help='Train and predict for every ticker, but write nothing to the database.')
     args = parser.parse_args()
     
     try:
-        ok = run_daily_predictions(markets_filter=args.market)
+        ok = run_daily_predictions(markets_filter=args.market, dry_run=args.dry_run)
         # Non-zero exit so Task Scheduler surfaces a failed run or a failed
         # outcome backfill. Both used to report LastResult=0 while doing
         # nothing — see the 2026-09-03 Forex run (14/14 tickers errored,

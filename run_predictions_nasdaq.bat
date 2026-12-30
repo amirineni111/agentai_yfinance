@@ -1,9 +1,9 @@
 @echo off
 REM ========================================================
-REM Daily AI Price Prediction Job - NASDAQ 100 ONLY
+REM Daily AI Direction + Rank Prediction Job - NASDAQ 100 ONLY
 REM ========================================================
 REM Run this batch file daily via Windows Task Scheduler
-REM Recommended time: 6:00 PM EST (after NASDAQ market close)
+REM Scheduled: 7:30 PM ET, after the 5:30 PM price load and indicator refreshes
 REM ========================================================
 
 echo.
@@ -19,16 +19,22 @@ cd /d "%~dp0"
 REM Create logs directory if it doesn't exist
 if not exist "logs" mkdir logs
 
-REM Fixed log file — overwritten on each run
+REM Latest log, plus a dated copy kept for 30 days
 set LOGFILE=logs\prediction_NASDAQ_latest.log
 
 REM Run the prediction job for NASDAQ 100 only
 echo Running NASDAQ 100 prediction job...
 echo Output will be saved to: %LOGFILE%
 "%~dp0venv\Scripts\python.exe" daily_prediction_job.py --market "NASDAQ 100" > "%LOGFILE%" 2>&1
+set RC=%ERRORLEVEL%
+
+REM Keep a dated copy so past runs can be investigated
+for /f %%d in ('powershell -NoProfile -Command "Get-Date -Format yyyy-MM-dd"') do set RUNDATE=%%d
+copy /y "%LOGFILE%" "logs\prediction_NASDAQ_%RUNDATE%.log" >nul
+forfiles /p logs /m prediction_NASDAQ_2*.log /d -30 /c "cmd /c del @path" >nul 2>&1
 
 REM Check if successful
-if %ERRORLEVEL% EQU 0 (
+if %RC% EQU 0 (
     echo.
     echo ============================================
     echo   NASDAQ 100 Prediction Job Completed!
@@ -41,12 +47,12 @@ if %ERRORLEVEL% EQU 0 (
     echo.
     echo ============================================
     echo   ERROR: NASDAQ 100 Prediction Job Failed!
-    echo   Error Code: %ERRORLEVEL%
+    echo   Error Code: %RC%
     echo   Finished: %date% %time%
     echo ============================================
     echo.
-    echo [%date% %time%] ERROR: NASDAQ 100 prediction job failed with code %ERRORLEVEL% >> prediction_job.log
+    echo [%date% %time%] ERROR: NASDAQ 100 prediction job failed with code %RC% >> prediction_job.log
     echo Error details in: %LOGFILE%
 )
 
-exit /b %ERRORLEVEL%
+exit /b %RC%

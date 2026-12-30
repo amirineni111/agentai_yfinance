@@ -50,6 +50,8 @@ streamlit-trading-dashboard/
 ├── streamlitapp_20251123_v2.py      # MAIN — 12,085-line monolithic Streamlit app
 ├── daily_prediction_job.py          # AI direction pipeline (LGB+LogReg, 7-day UP/FLAT/DOWN)
 ├── backfill_actual_prices.py        # Strategy 2 outcome backfill; owns the shared grading SQL
+├── backtest_predictions.py          # READ-ONLY backtest of the job's own code: build / run / report
+├── verify_prediction_job.py         # Fast synthetic checks of the job, no database needed
 ├── backfill_strategy1_outcomes.py   # Strategy 1 outcome backfill (NASDAQ/NSE/Forex ML tables)
 ├── daily_signal_tracking_job.py     # Signal tracking job (7 PM)
 ├── run_predictions_{nasdaq,nse,forex}.bat  # Per-market launchers
@@ -155,19 +157,43 @@ This repo creates views consumed by the **entire ecosystem** including the agent
 | `run_predictions_nse.bat` | `daily_prediction_job.py --market "NSE 500"` |
 | `run_predictions_forex.bat` | `daily_prediction_job.py --market "Forex"` |
 
-**It is a direction classifier, not a price model.** Predicts one of three
-classes over a **7-day** horizon: `UP` / `FLAT` / `DOWN`.
+Add `--dry-run` to run everything without storing.
+
+**It is a direction classifier plus a stock ranking, not a price model.** Each row
+gets a class over a **7-calendar-day** horizon (`UP` / `FLAT` / `DOWN`). NASDAQ and
+NSE rows are also ranked against the rest of their market. By the user's choice the rank is
+**not stored**: readers see it only through `is_actionable` and `suppression_reason`, so
+any consumer that ignores `is_actionable` gets none of the benefit.
 
 | Aspect | Detail |
 |---|---|
-| Models | LightGBM (`LGBMClassifier`) + `LogisticRegression`, blended by walk-forward accuracy share (weights clamped to `[0.30, 0.70]`) |
-| Training | **Retrained from scratch every run**, per sector, per market. Nothing is pickled — there is no persisted artifact. NASDAQ trains 12 GICS sector models; NSE and Forex train one pooled model each. |
-| `model_name` | `'Ensemble'` — the LGB+LR blend. LR/GB/RF were retired 2026-02-12 (`RETIRED_MODELS`). |
-| Features | 17, in `SELECTED_FEATURES_V4` (price/RSI/MACD/BB/volume/volatility/52w/relative strength/sector momentum + 4 sentiment features) |
-| Validation | 5-window walk-forward with a purge gap; the **blended** ensemble is scored, not the two models separately |
-| FLAT band | Recalibrated **every run** per market to `0.5 x median(|7-day return|)`, clamped `[0.8%, 4%]`. Stored per row in `flat_band_pct`. |
-| Confidence | Isotonic calibration of winning-class probability → P(correct), fitted on out-of-fold walk-forward predictions. Bounds `[5, 95]` are a sanity guard only. |
-| Actionability | `is_actionable=1` requires: clean price series, a non-FLAT call, an expected move at least as large as the market's calibrated FLAT band, and `model_confidence >= ACTIONABLE_CONFIDENCE_MIN`. Market regime is recorded in `suppression_reason` but no longer gates. |
+| Version | v5 since `prediction_date` 2026-12-30. The table has no version column; split accuracy at that date. |
+| Direction model | LightGBM + `LogisticRegression`, 3 classes, blended by walk-forward accuracy share (weights clamped to `[0.30, 0.70]`). One per NASDAQ sector (`nasdaq_top100` map); NSE uses its sector map with small sectors pooled; Forex uses one pool. |
+| Rank model | `train_rank_model()`: one LightGBM + LogisticRegression blend per market (NASDAQ, NSE). Target: does the stock beat its market's median return that day? |
+| Training | **Retrained from scratch every run**, nothing is pickled. Full history since 2022, refitted on all labelled rows. Rows spanning an unadjusted split are dropped. |
+| Target | **5 trading bars** (`TARGET_BARS`), which is what the 7-calendar-day grader measures. `days_ahead` stays 7. |
+| `model_name` | `'Ensemble'`. LR/GB/RF were retired 2026-02-12 (`RETIRED_MODELS`). |
+| Features | 13 in `SELECTED_FEATURES_V4`; `RANK_FEATURES` adds `ret_5` and `mom_120`. Sentiment features were dropped in v5 because they lowered backtest accuracy. |
+| Market index | `load_index_returns()`: the universe's daily median return (Forex: DXY). Before v5 it read a table that does not exist, so two features were always 0. |
+| Validation | 3 walk-forward folds, split and purged **by date**. Pooled data has many rows per day, so a row-based gap leaks. |
+| FLAT band | Recalibrated **every run** per market to `0.5 x median(|5-bar return|)`, clamped `[0.8%, 4%]`. Stored per row in `flat_band_pct`. |
+| Confidence | Isotonic, per class, calibrated to the **grader's** rule, so a coin flip is ~50. Not comparable with rows before v5. |
+| Actionability | See below. |
+
+**What makes a row actionable** (`decide_actionable`; the first failing check is the
+`suppression_reason`): `PRICE_ARTIFACT` → `STALE_BAR` → `FLAT` → `IMMATERIAL`, then
+one of two gates:
+
+- **Rank gate** (`RANK_GATE_ENABLED[market]` True): the stock must be in the top or
+  bottom 10% (`RANK_NEUTRAL` otherwise) **and** the direction must agree
+  (`RANK_CONFLICT` otherwise).
+- **Confidence gate** (False): `model_confidence >= ACTIONABLE_CONFIDENCE_MIN[market]`
+  (NASDAQ 60, Forex 55), otherwise `LOW_CONFIDENCE`.
+
+Only turn a rank gate on when the full-universe backtest passes all of: rank
+correlation t > 2 in both periods, better top/bottom-decile accuracy than the old
+model in both, and a positive spread after costs on liquid tickers. At the
+2026-12-30 test NSE passed (only just on the last point) and NASDAQ failed.
 
 **Exit codes.** The job exits non-zero when the outcome backfill fails, when a
 run stores zero predictions despite errors, or when more than `MAX_ERROR_RATE`
@@ -206,7 +232,7 @@ call is untrustworthy too, not just the magnitude.
 | model_confidence | DECIMAL(5,2) | Calibrated P(correct) as a percentage |
 | flat_band_pct | FLOAT | The FLAT band in force when this row was written; the grader scores FLAT against **this**, not a constant |
 | is_actionable | BIT | 1 = tradeable signal. Consumers filter `ISNULL(is_actionable,1)=1` |
-| suppression_reason | VARCHAR | `'PRICE_ARTIFACT'` / `'FLAT'` / `'IMMATERIAL'` / `'LOW_CONFIDENCE'`, optionally suffixed `/SIDEWAYS` or `/INSUFFICIENT`. Evaluated in that order — the first that applies wins. |
+| suppression_reason | VARCHAR | `'PRICE_ARTIFACT'` / `'STALE_BAR'` / `'FLAT'` / `'IMMATERIAL'` / `'RANK_NEUTRAL'` / `'RANK_CONFLICT'` / `'LOW_CONFIDENCE'`, optionally suffixed `/SIDEWAYS` or `/INSUFFICIENT`. The first that applies wins. |
 | actual_price | FLOAT | Last close in `[prediction_date, target_date]`, filled by the backfill |
 | direction_correct | BIT | Graded per class; FLAT uses `flat_band_pct` |
 | absolute_error, squared_error, percentage_error | FLOAT | Magnitude-proxy error — see caveat above |
@@ -223,8 +249,16 @@ A single blended accuracy number over this table is **not interpretable**:
   legacy rows outnumber the current ones.
 
 Always scope to `prediction_date >= '2026-05-25' AND predicted_direction IS NOT NULL`,
-filter `ISNULL(is_actionable,1)=1`, and report **balanced accuracy** plus
-**per-class lift over base rate**.
+filter `ISNULL(is_actionable,1)=1`, split at 2026-12-30 (v5), and compare each class
+with its **same-day base rate over the whole market** under the grader's own rule: UP
+against the share of stocks that rose that day, not the share that rose beyond the
+FLAT band. Mixing those two rules once produced a false "1.5x lift". Do not take the
+base rate from the actionable rows themselves.
+
+For the rank gate, also check how often UP rows beat, and DOWN rows lagged, that day's
+median `actual_change_pct`; 50% is no skill. Check liquid stocks
+with next-day entry before calling an edge tradeable: on NSE most of it sits in thinly
+traded names.
 
 ### Outcome backfill
 
@@ -277,7 +311,7 @@ All market data + ML prediction tables from the ecosystem.
 ### Tables This Repo WRITES
 | Table | Purpose |
 |-------|---------|
-| `ai_prediction_history` | AI price predictions (LR/GB/RF) |
+| `ai_prediction_history` | AI direction and rank predictions |
 | `signal_tracking_history` | Signal outcome tracking |
 | `daily_signals_history` | Daily signal snapshots |
 
@@ -291,7 +325,7 @@ All market data + ML prediction tables from the ecosystem.
 ### Critical
 - **Monolithic main app**: `streamlitapp_20251123_v2.py` is 12,085 lines in a single file — needs decomposition into pages/
 - **SQL credentials in code**: Connection strings with username/password hardcoded (should use .env)
-- **No tests**: No automated test suite
+- **Few tests**: only `verify_prediction_job.py` (AI prediction job); nothing for the dashboard
 
 ### Improvements Needed
 - Break `streamlitapp_20251123_v2.py` into separate page modules (Streamlit multipage app pattern)
